@@ -1,0 +1,25 @@
+{
+  "_comment": "Each query has: q (what is typed into grobie-memory-bank), rg (the pattern a person would type into rg -i: the most distinctive term), and relevant_all (a file counts as a correct answer only if it contains ALL of these strings, case-insensitive; checked by reading the returned file, not by either tool's own ranking).",
+  "queries": [
+    {"id": "q01", "q": "Jetson Thor T5000 memory", "rg": "T5000", "relevant_all": ["T5000", "128 GB"]},
+    {"id": "q02", "q": "H2 arm payload rated peak", "rg": "payload", "relevant_all": ["payload", "~15 kg"]},
+    {"id": "q03", "q": "H2 battery hot-swappable", "rg": "hot-swappable", "relevant_all": ["not hot-swappable"]},
+    {"id": "q04", "q": "H2 operating voltage FCC filing", "rg": "operating voltage", "relevant_all": ["operating voltage 64.8 V"]},
+    {"id": "q05", "q": "Unitree FCC ID", "rg": "FCC", "relevant_all": ["2A5PE-YUSHU012"]},
+    {"id": "q06", "q": "H2 Plus reseller price", "rg": "reseller", "relevant_all": ["reseller", "$240,000"]},
+    {"id": "q07", "q": "RTX 5090 AI TOPS FP4 sparsity", "rg": "AI TOPS", "relevant_all": ["AI TOPS", "3,352"]},
+    {"id": "q08", "q": "H2 weight with battery", "rg": "weight", "relevant_all": ["Weight (with battery)", "~70 kg"]},
+    {"id": "q09", "q": "SharpaWave tactile hands degrees of freedom", "rg": "SharpaWave", "relevant_all": ["SharpaWave", "22-DoF"]},
+    {"id": "q10", "q": "joint motor torque cap hip knee", "rg": "torque cap", "relevant_all": ["torque cap", "360 N.m"]},
+    {"id": "q11", "q": "Thor FP4 TFLOPS", "rg": "TFLOPS", "relevant_all": ["Thor", "2,070 FP4 TFLOPS"]},
+    {"id": "q12", "q": "compliance calendar internal target days before due date", "rg": "internal target", "relevant_all": ["internal target = 7 days before"]},
+    {"id": "q13", "q": "Vertiv sales orders guidance", "rg": "Vertiv", "relevant_all": ["Vertiv", "61%"]},
+    {"id": "q14", "q": "Micron Kioxia warning", "rg": "Kioxia", "relevant_all": ["Micron", "Kioxia", "5.8%"]},
+    {"id": "q15", "q": "SK hynix SKHY premium over Seoul", "rg": "SKHY", "relevant_all": ["SKHY", "35%"]},
+    {"id": "q16", "q": "Okta S&P 500 replacing Kenvue", "rg": "Kenvue", "relevant_all": ["Okta", "Kenvue", "Nov. 4"]},
+    {"id": "q17", "q": "Arista Networks sales surge stock fell", "rg": "Arista", "relevant_all": ["Arista", "58.5%"]},
+    {"id": "q18", "q": "Energy Fuels uranium rare earths", "rg": "Energy Fuels", "relevant_all": ["Energy Fuels", "Nov. 5"]},
+    {"id": "q19", "q": "Essar refinery Rosneft sanctions", "rg": "Rosneft", "relevant_all": ["Essar", "Rosneft"]},
+    {"id": "q20", "q": "H2 battery pack kWh smart lithium", "rg": "kWh", "relevant_all": ["0.9", "kWh", "H2 battery"]}
+  ]
+}

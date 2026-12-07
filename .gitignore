@@ -1,0 +1,13 @@
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.db
+*.db-*
+memory-bank-data/
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+build/
+dist/
+bench/*.private.*

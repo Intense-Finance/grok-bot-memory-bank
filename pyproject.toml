@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "grobie-memory-bank"
+version = "0.1.0"
+description = "Searchable long-term memory bank for the Grobie crew (SQLite FTS5 benchmark build)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+classifiers = [
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+grobie-memory-bank = "grobie_memory_bank.cli:main"
+
+[tool.setuptools]
+packages = ["grobie_memory_bank"]
