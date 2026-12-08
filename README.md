@@ -53,6 +53,58 @@ Plain queries are split into terms and ANDed; `"double quotes"` make phrases and
 - The database is about 1.5x the size of the indexed text.
 - Single writer: run one `index` at a time.
 
+## Always-on service (fast lookups from the shell)
+
+The one-shot CLI spends most of its ~34 ms starting Python and opening the database. The `serve` mode keeps the database open in a long-lived process and answers searches over a Unix domain socket, so a lookup from the shell costs about 2–3 ms end to end (see the service table under [Benchmark](#benchmark)).
+
+### Pieces
+
+| Piece | Path |
+|---|---|
+| Server | `python3 -m grobie_memory_bank serve` (module `grobie_memory_bank/server.py`) |
+| Fast client (C, standard library only) | source `client/gmb.c`; built to `<state>/bin/gmb` |
+| Supervisor loop (restarts the server on crash, backoff 1 s → 60 s) | `service/supervise.sh` |
+| Control scripts | `service/start.sh`, `service/stop.sh`, `service/status.sh` (shared settings in `service/common.sh`) |
+| State directory (`<state>`, mode 700) | `/workspace/grobie/memory-bank-data/service` (override `GROBIE_MB_STATE`) |
+| Socket (mode 600, Unix domain only, never TCP) | `<state>/mb.sock` (override `--socket` / `GROBIE_MB_SOCKET`) |
+| Log | `<state>/service.log` |
+| Pidfiles | `<state>/supervisor.pid`, `<state>/server.pid` |
+| Re-index roots / extra excludes (one per line) | `<state>/roots.txt`, `<state>/excludes.txt` |
+
+There is no systemd on the box, so `supervise.sh` is the supervisor. It runs detached (`setsid nohup`), holds a `flock` so only one supervisor runs, and closes that lock for the server so a server orphaned by a killed supervisor does not block a new supervisor. A new supervisor adopts a server that is still running instead of starting a second one.
+
+### Commands
+
+```sh
+service/start.sh     # idempotent: builds the client if needed, starts the supervisor if not running, health-checks
+service/status.sh    # supervisor + server alive, and a real search through the socket returns results; exit 0 healthy, 1 not
+service/status.sh --wait 15
+service/stop.sh      # stops supervisor and server (removes only its own pid/socket files)
+
+<state>/bin/gmb "jetson thor memory"          # same text output as `search`
+<state>/bin/gmb --json -n 5 "gearbox torque"
+<state>/bin/gmb ping | status | reindex
+```
+
+`start.sh` is safe to call from a periodic health check: if everything is running it changes nothing; if the box was rebooted or replaced it brings the service back. Typical check: `service/status.sh || service/start.sh`.
+
+The client takes the same search options as the CLI (`-n/--limit`, `--path`, `--since`, `--until`, `--mode`, `--raw`, `--chunks`, `--json`) and returns the same output and exit codes (0 results, 1 no results, 2 error). Exit code 3 means the server could not be reached. If no C compiler is available, `start.sh` warns and the status check falls back to a small Python socket client.
+
+### Automatic re-indexing
+
+Inside the server a background thread runs the normal incremental `index` (same mtime/size check, same built-in skips and secret-name exclusions, plus the globs in `excludes.txt`) over the roots in `roots.txt`:
+
+- first pass about 5 s after start, then every 600 s (10 min); change with `--reindex-interval SECONDS`, 0 disables the schedule;
+- `gmb reindex` asks for a pass right away;
+- a no-change pass takes about 0.8–1.4 s on the current corpus; searches keep answering while it runs (measured median unchanged, occasional single lookup up to ~20 ms);
+- the roots list is read on every pass, so adding a root to `roots.txt` takes effect without a restart.
+
+Limits: only the roots listed in `roots.txt` are scanned. A new top-level project folder is not picked up until it is added to that list. Files that disappear are pruned only inside the scanned roots, as with the CLI.
+
+### Wire protocol
+
+One request and one reply per connection. Request: `GMB1 <json object>\n`, for example `GMB1 {"op":"search","query":"jetson thor","limit":5,"json":true}\n`. Reply: `GMB1 <exit-code> <nbytes>\n` followed by exactly `<nbytes>` bytes of body. Ops: `search`, `ping`, `status` (JSON with uptime, request count and the last re-index result), `reindex`.
+
 ## Benchmark
 
 `bench/bench.py` builds a fresh index, times it, runs the queries in `bench/queries.json` against the index and against `rg -i`, and writes `bench/RESULTS.md`. Correctness is judged by reading each returned file for the query's required strings, not by either tool's own ranking. The corpus used for the published results is private (about 11.6k files, 389 MiB of text); the script runs on any folders you give it, with your own `queries.json`:
@@ -73,6 +125,18 @@ Headline numbers from the published run (details, method and caveats in [`bench/
 Index: 11,600 files, 358,906 chunks, 601 MiB database from 389 MiB of text, built in 36.8 s; a no-change re-index takes 0.81 s.
 
 What this does and does not show: the index is much faster than plain `rg` over everything (which walks virtual environments, media and backups), and has sub-millisecond latency when held in a long-lived process. Against a well-scoped `rg` the one-shot CLI advantage is small (the process start-up dominates), and rg is exact while the index can miss on ranking: 4 of the 20 queries did not surface a correct file in the top 5. The real gain here is ranking and far less output to read, not raw speed.
+
+### Service client latency
+
+Measured 2026-12-07 ~21:40 CST on the same box and the same 20 queries (`bench/queries.json`, `limit` 10, `--json`), modes interleaved per query, 15 timed runs each after warm-ups. "Median" = median over the 20 per-query medians. The machine was busier during this run (load average ~0.9 to ~3.6) than during the published benchmark above, which is why the one-shot CLI reads higher here (30–42 ms) than the 34.3 ms there.
+
+| lookup from the shell / process | median latency |
+|---|---:|
+| `gmb` client → always-on service (Unix socket) | 2.7 ms |
+| in-process `core.search` | 1.5–1.7 ms |
+| one-shot CLI `python3 -m grobie_memory_bank search --json` | 30–42 ms |
+
+The `gmb` round trip adds about 1 ms over the in-process search (process start of the small C client plus socket). That is roughly 11–15x faster than the one-shot CLI.
 
 ## Development
 

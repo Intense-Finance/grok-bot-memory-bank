@@ -8,7 +8,7 @@ import json
 import os
 import sys
 
-from . import __version__, core
+from . import __version__, core, server
 
 
 def _human(n: float) -> str:
@@ -108,6 +108,24 @@ def cmd_stats(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    paths = server.state_paths(args.state_dir)
+    interval = server.DEFAULT_REINDEX_INTERVAL if args.reindex_interval is None else args.reindex_interval
+    srv = server.Server(
+        db_path=_db(args),
+        socket_path=args.socket or os.environ.get("GROBIE_MB_SOCKET") or paths["socket"],
+        roots_file=args.roots_file or paths["roots"],
+        excludes_file=args.excludes_file or paths["excludes"],
+        reindex_interval=interval,
+        max_bytes=int(args.max_mb * 1024 * 1024),
+    )
+    try:
+        return srv.run()
+    except (FileNotFoundError, RuntimeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="grobie-memory-bank",
                                 description="Searchable long-term memory bank (SQLite FTS5).")
@@ -140,6 +158,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="show every matching chunk, not just the best one per file")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_search)
+
+    v = sub.add_parser("serve", help="run the always-on search server on a Unix domain socket")
+    v.add_argument("--socket", help="Unix socket path (env GROBIE_MB_SOCKET; default <state>/mb.sock)")
+    v.add_argument("--state-dir", help="state directory for socket, pidfiles, roots list "
+                                       "(env GROBIE_MB_STATE; default " + server.DEFAULT_STATE_DIR + ")")
+    v.add_argument("--roots-file", help="roots to re-index, one per line (default <state>/roots.txt)")
+    v.add_argument("--excludes-file", help="extra exclude globs, one per line (default <state>/excludes.txt)")
+    v.add_argument("--reindex-interval", type=float, default=None, metavar="SECONDS",
+                   help="seconds between incremental re-index runs; 0 disables (default 600)")
+    v.add_argument("--max-mb", type=float, default=core.DEFAULT_MAX_BYTES / 1048576,
+                   help="re-index skips files larger than this (default %(default)s MB)")
+    v.set_defaults(fn=cmd_serve)
 
     t = sub.add_parser("stats", help="database statistics")
     t.add_argument("--json", action="store_true")
