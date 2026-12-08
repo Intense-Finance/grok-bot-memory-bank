@@ -4,6 +4,8 @@
 >
 > **Community project by INTENSE FINANCE, LLC. It is not an official xAI or Grok product.**
 
+**See also:** Grobie's open hardware drawings, CAD and studies are public at [github.com/Intense-Finance/grobie-open-hardware](https://github.com/Intense-Finance/grobie-open-hardware).
+
 A searchable long-term memory for Grok Bots. It indexes the plain-text files in your bot's workspace (notes, research, drafts, logs, code) into one SQLite database with FTS5 full-text search and answers bm25-ranked queries as `path:line` plus a snippet, in about 2.7 ms from the shell, through a small always-on local service. Pure Python 3 standard library plus an optional tiny C client. GPLv3.
 
 ```sh
