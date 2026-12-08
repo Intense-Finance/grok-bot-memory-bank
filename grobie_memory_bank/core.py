@@ -26,7 +26,6 @@ import sqlite3
 import time
 from typing import Iterable, Iterator
 
-DEFAULT_DB = "/workspace/grobie/memory-bank-data/mb.sqlite"
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # files larger than this are skipped
 CHUNK_CHARS = 1200  # soft cap on characters per chunk
 CHUNK_LINES = 40  # soft cap on lines per chunk
@@ -248,13 +247,23 @@ class IndexReport:
         self.seen = self.added = self.updated = self.unchanged = self.touched = 0
         self.removed = self.skipped_binary = self.skipped_secret = 0
         self.chunks_written = self.bytes_read = self.errors = 0
+        self.prune_skipped = 0  # rows a guarded prune refused to remove
         self.walk_counters: dict = {}
         self.seconds = 0.0
 
 
 def index_paths(conn: sqlite3.Connection, roots: list[str], opts: Options | None = None,
                 prune: bool = True, db_path: str | None = None,
-                progress=None) -> IndexReport:
+                progress=None, prune_scope: list[str] | None = None,
+                prune_guard: float | None = None) -> IndexReport:
+    """Incrementally index `roots`.
+
+    Vanished files are pruned inside the scanned roots and, if given, inside
+    `prune_scope` (prefixes such as the workspace, so a deleted or newly excluded
+    top-level folder drops out). With `prune_guard` (e.g. 0.5) a prune that would
+    remove more than that fraction of the known files is skipped, which protects
+    the index when a mount is briefly missing.
+    """
     opts = opts or Options()
     rep = IndexReport()
     t0 = time.perf_counter()
@@ -322,12 +331,16 @@ def index_paths(conn: sqlite3.Connection, roots: list[str], opts: Options | None
                 progress(rep)
     if prune:
         # remove files that vanished, but only inside the roots that were scanned
-        for p, (fid, _m, _s) in known.items():
-            if p in seen_paths:
-                continue
-            if any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in roots_abs):
+        scopes = roots_abs + [os.path.abspath(x) for x in (prune_scope or [])]
+        victims = [fid for p, (fid, _m, _s) in known.items()
+                   if p not in seen_paths
+                   and any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in scopes)]
+        if prune_guard is not None and len(known) > 100 and len(victims) > prune_guard * len(known):
+            rep.prune_skipped = len(victims)
+        else:
+            for fid in victims:
                 conn.execute("DELETE FROM files WHERE id=?", (fid,))
-                rep.removed += 1
+            rep.removed += len(victims)
     conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('last_index', ?)",
                  (_dt.datetime.now().astimezone().isoformat(timespec="seconds"),))
     conn.commit()

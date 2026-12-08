@@ -11,21 +11,9 @@ wait_s=0
 
 run_query() {  # run_query QUERY -> sets out, rc
     if [ -x "$CLIENT" ]; then
-        out="$("$CLIENT" --socket "$SOCK" -n 3 "$1" 2>&1)"; rc=$?
+        out="$("$CLIENT" --no-autostart --socket "$SOCK" -n 3 "$1" 2>&1)"; rc=$?
     else
-        out="$(GROBIE_MB_SOCKET="$SOCK" "$PYTHON" -c '
-import json, os, socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(os.environ["GROBIE_MB_SOCKET"])
-s.sendall(b"GMB1 " + json.dumps({"op": "search", "query": sys.argv[1], "limit": 3}).encode() + b"\n")
-data = b""
-while True:
-    part = s.recv(65536)
-    if not part: break
-    data += part
-hdr, body = data.split(b"\n", 1)
-sys.stdout.write(body.decode())
-sys.exit(int(hdr.split()[1]))
-' "$1" 2>&1)"; rc=$?
+        out="gmb client not installed (run service/start.sh)"; rc=3
     fi
 }
 
@@ -57,6 +45,7 @@ echo "server:     $srv"
 echo "socket:     $SOCK $( [ -S "$SOCK" ] && stat -c '(%a)' "$SOCK" || echo '(missing)')"
 echo "query:      $query  [\"$used\"]"
 printf '%s\n' "$out" | head -2 | sed 's/^/            /'
+echo "data:       $MB_DATA   (config: $MB_CONFIG)"
 echo "log:        $LOG"
 case "$sup$srv$query" in
     yes*yes*ok) echo "status:     HEALTHY"; exit 0 ;;

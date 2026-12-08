@@ -22,7 +22,7 @@ on_term() {
 trap on_term TERM INT
 
 backoff=1
-echo "$(ts) [supervisor $$] started (repo $REPO, reindex every ${REINDEX_INTERVAL}s)" >>"$LOG"
+echo "$(ts) [supervisor $$] started (code $REPO, data $MB_DATA, reindex every ${REINDEX_INTERVAL}s)" >>"$LOG"
 while [ "$stopping" -eq 0 ]; do
     start=$(date +%s)
     if pid_alive "$SRV_PID" "grobie_memory_bank --db"; then
@@ -32,7 +32,7 @@ while [ "$stopping" -eq 0 ]; do
         echo "$(ts) [supervisor $$] adopting running server pid $child" >>"$LOG"
     else
         adopted=0
-        "$PYTHON" -m grobie_memory_bank --db "$DB" serve --state-dir "$STATE" --socket "$SOCK" \
+        "$PYTHON" -m grobie_memory_bank --db "$DB" serve --socket "$SOCK" \
             --reindex-interval "$REINDEX_INTERVAL" >>"$LOG" 2>&1 8>&- &
         child=$!
     fi

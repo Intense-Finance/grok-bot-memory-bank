@@ -8,7 +8,7 @@ import json
 import os
 import sys
 
-from . import __version__, core, server
+from . import __version__, config, core, server
 
 
 def _human(n: float) -> str:
@@ -19,21 +19,42 @@ def _human(n: float) -> str:
     return str(n)
 
 
+def _settings() -> config.Settings:
+    return config.Settings()
+
+
 def _db(args) -> str:
-    return args.db or os.environ.get("GROBIE_MB_DB") or core.DEFAULT_DB
+    return os.path.abspath(os.path.expanduser(args.db)) if args.db else _settings().db
 
 
 def cmd_index(args) -> int:
-    conn = core.connect(_db(args))
-    opts = core.Options(max_bytes=int(args.max_mb * 1024 * 1024), extra_exclude=args.exclude or [])
+    st = _settings()
+    db = _db(args)
+    conn = core.connect(db)
+    if args.paths:  # explicit folders: exactly what was asked for
+        roots, excludes = args.paths, list(args.exclude or [])
+        scope, guard = None, None
+        max_mb = args.max_mb if args.max_mb is not None else core.DEFAULT_MAX_BYTES / 1048576
+    else:  # no paths: the configured / auto-detected roots, same as the service uses
+        roots = st.roots()
+        excludes = st.excludes() + list(args.exclude or [])
+        scope, guard = st.prune_scope(), 0.5
+        max_mb = args.max_mb if args.max_mb is not None else st.max_mb
+        if not roots:
+            print("error: no folders to index (set workspace/root in the config, see README)",
+                  file=sys.stderr)
+            return 2
+        if not args.quiet:
+            print(f"indexing {len(roots)} folders into {db}", file=sys.stderr)
+    opts = core.Options(max_bytes=int(max_mb * 1024 * 1024), extra_exclude=excludes)
 
     def progress(rep):
         if not args.quiet:
             print(f"  ... {rep.seen} files seen, {rep.added} added, {rep.updated} updated",
                   file=sys.stderr)
 
-    rep = core.index_paths(conn, args.paths, opts, prune=not args.no_prune,
-                           db_path=_db(args), progress=progress)
+    rep = core.index_paths(conn, roots, opts, prune=not args.no_prune, db_path=db,
+                           progress=progress, prune_scope=scope, prune_guard=guard)
     if args.optimize:
         core.optimize(conn)
     out = {
@@ -41,7 +62,8 @@ def cmd_index(args) -> int:
         "updated": rep.updated, "unchanged": rep.unchanged, "touched": rep.touched,
         "removed": rep.removed, "skipped_binary": rep.skipped_binary,
         "skipped_secret": rep.skipped_secret, "chunks_written": rep.chunks_written,
-        "bytes_read": rep.bytes_read, "errors": rep.errors, **rep.walk_counters,
+        "bytes_read": rep.bytes_read, "errors": rep.errors,
+        "prune_skipped": rep.prune_skipped, **rep.walk_counters,
     }
     if args.json:
         print(json.dumps(out, indent=2))
@@ -53,6 +75,9 @@ def cmd_index(args) -> int:
         skipped = {k: v for k, v in rep.walk_counters.items()}
         skipped.update({"binary": rep.skipped_binary, "secret_key": rep.skipped_secret})
         print("skipped: " + ", ".join(f"{k}={v}" for k, v in skipped.items() if v))
+        if rep.prune_skipped:
+            print(f"warning: prune skipped, it would have removed {rep.prune_skipped} rows "
+                  f"(more than half the index); check that the folders are mounted", file=sys.stderr)
     return 0
 
 
@@ -109,16 +134,10 @@ def cmd_stats(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    paths = server.state_paths(args.state_dir)
-    interval = server.DEFAULT_REINDEX_INTERVAL if args.reindex_interval is None else args.reindex_interval
-    srv = server.Server(
-        db_path=_db(args),
-        socket_path=args.socket or os.environ.get("GROBIE_MB_SOCKET") or paths["socket"],
-        roots_file=args.roots_file or paths["roots"],
-        excludes_file=args.excludes_file or paths["excludes"],
-        reindex_interval=interval,
-        max_bytes=int(args.max_mb * 1024 * 1024),
-    )
+    st = _settings()
+    interval = st.reindex_interval if args.reindex_interval is None else args.reindex_interval
+    srv = server.Server(settings=st, db_path=_db(args),
+                        socket_path=args.socket or st.socket, reindex_interval=interval)
     try:
         return srv.run()
     except (FileNotFoundError, RuntimeError) as e:
@@ -126,17 +145,46 @@ def cmd_serve(args) -> int:
         return 2
 
 
+def cmd_roots(args) -> int:
+    st = _settings()
+    roots = st.roots()
+    if args.json:
+        print(json.dumps({"roots": roots, "excludes": st.excludes(), "workspace": st.workspace,
+                          "auto_roots": st.auto_roots}, indent=2))
+        return 0
+    print(f"# workspace {st.workspace}, auto_roots={int(st.auto_roots)}, config {st.config_file}")
+    for r in roots:
+        print(r)
+    print(f"# {len(roots)} folders; excludes: " + ", ".join(st.excludes()), file=sys.stderr)
+    return 0
+
+
+def cmd_config(args) -> int:
+    st = _settings()
+    if args.shell:
+        print(st.shell_vars())
+    else:
+        print(json.dumps({"config_file": st.config_file, "data_dir": st.data_dir,
+                          "state_dir": st.state_dir, "db": st.db, "socket": st.socket,
+                          "repo": st.repo, "workspace": st.workspace,
+                          "auto_roots": st.auto_roots, "extra_roots": st.extra_roots,
+                          "extra_excludes": st.extra_excludes,
+                          "reindex_interval": st.reindex_interval}, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="grobie-memory-bank",
+    p = argparse.ArgumentParser(prog="grok-bot-memory-bank",
                                 description="Searchable long-term memory bank (SQLite FTS5).")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    p.add_argument("--db", help=f"database file (env GROBIE_MB_DB; default {core.DEFAULT_DB})")
+    p.add_argument("--db", help="database file (env MEMORY_BANK_DB; default <data dir>/mb.sqlite)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    i = sub.add_parser("index", help="index (or incrementally re-index) files and folders")
-    i.add_argument("paths", nargs="+")
-    i.add_argument("--max-mb", type=float, default=core.DEFAULT_MAX_BYTES / 1048576,
-                   help="skip files larger than this (default %(default)s MB)")
+    i = sub.add_parser("index", help="index (or incrementally re-index) files and folders; "
+                                     "with no paths, the configured/auto-detected roots")
+    i.add_argument("paths", nargs="*")
+    i.add_argument("--max-mb", type=float, default=None,
+                   help="skip files larger than this (default 2 MB)")
     i.add_argument("--exclude", action="append", metavar="GLOB",
                    help="extra glob to skip, matched on file/dir name or full path (repeatable)")
     i.add_argument("--no-prune", action="store_true", help="keep rows for files that vanished")
@@ -160,16 +208,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_search)
 
     v = sub.add_parser("serve", help="run the always-on search server on a Unix domain socket")
-    v.add_argument("--socket", help="Unix socket path (env GROBIE_MB_SOCKET; default <state>/mb.sock)")
-    v.add_argument("--state-dir", help="state directory for socket, pidfiles, roots list "
-                                       "(env GROBIE_MB_STATE; default " + server.DEFAULT_STATE_DIR + ")")
-    v.add_argument("--roots-file", help="roots to re-index, one per line (default <state>/roots.txt)")
-    v.add_argument("--excludes-file", help="extra exclude globs, one per line (default <state>/excludes.txt)")
+    v.add_argument("--socket", help="Unix socket path (env MEMORY_BANK_SOCKET; default <data dir>/service/mb.sock)")
     v.add_argument("--reindex-interval", type=float, default=None, metavar="SECONDS",
                    help="seconds between incremental re-index runs; 0 disables (default 600)")
-    v.add_argument("--max-mb", type=float, default=core.DEFAULT_MAX_BYTES / 1048576,
-                   help="re-index skips files larger than this (default %(default)s MB)")
     v.set_defaults(fn=cmd_serve)
+
+    r = sub.add_parser("roots", help="show the folders that would be indexed and the excludes in force")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(fn=cmd_roots)
+
+    c = sub.add_parser("config", help="show resolved settings (--shell: shell variables for the scripts)")
+    c.add_argument("--shell", action="store_true")
+    c.set_defaults(fn=cmd_config)
 
     t = sub.add_parser("stats", help="database statistics")
     t.add_argument("--json", action="store_true")

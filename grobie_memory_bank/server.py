@@ -25,29 +25,10 @@ import sys
 import threading
 import time
 
-from . import __version__, core
+from . import __version__, config, core
 
-DEFAULT_STATE_DIR = "/workspace/grobie/memory-bank-data/service"
-DEFAULT_REINDEX_INTERVAL = 600.0  # seconds
 PROTO = b"GMB1"
 MAX_REQUEST = 1024 * 1024
-
-
-def state_paths(state_dir: str | None = None) -> dict:
-    d = os.path.abspath(state_dir or os.environ.get("GROBIE_MB_STATE") or DEFAULT_STATE_DIR)
-    return {
-        "dir": d,
-        "socket": os.path.join(d, "mb.sock"),
-        "server_pid": os.path.join(d, "server.pid"),
-        "supervisor_pid": os.path.join(d, "supervisor.pid"),
-        "roots": os.path.join(d, "roots.txt"),
-        "excludes": os.path.join(d, "excludes.txt"),
-        "log": os.path.join(d, "service.log"),
-    }
-
-
-def default_socket() -> str:
-    return os.environ.get("GROBIE_MB_SOCKET") or state_paths()["socket"]
 
 
 def _now() -> str:
@@ -56,19 +37,6 @@ def _now() -> str:
 
 def log(msg: str) -> None:
     print(f"{_now()} [server {os.getpid()}] {msg}", file=sys.stderr, flush=True)
-
-
-def read_list(path: str) -> list[str]:
-    out = []
-    try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    out.append(line)
-    except FileNotFoundError:
-        pass
-    return out
 
 
 # --------------------------------------------------------------------------
@@ -96,15 +64,13 @@ def format_search(query: str, hits: list, mode: str, req_mode: str, as_json: boo
 # --------------------------------------------------------------------------
 
 class Server:
-    def __init__(self, db_path: str, socket_path: str, roots_file: str | None = None,
-                 excludes_file: str | None = None, reindex_interval: float = DEFAULT_REINDEX_INTERVAL,
-                 max_bytes: int = core.DEFAULT_MAX_BYTES):
-        self.db_path = os.path.abspath(db_path)
-        self.socket_path = socket_path
-        self.roots_file = roots_file
-        self.excludes_file = excludes_file
-        self.reindex_interval = reindex_interval
-        self.max_bytes = max_bytes
+    def __init__(self, settings: config.Settings, db_path: str | None = None,
+                 socket_path: str | None = None, reindex_interval: float | None = None):
+        self.settings = settings
+        self.db_path = os.path.abspath(db_path or settings.db)
+        self.socket_path = socket_path or settings.socket
+        self.reindex_interval = settings.reindex_interval if reindex_interval is None else reindex_interval
+        self.first_run = False
         self.conn: sqlite3.Connection | None = None
         self.db_ident: tuple | None = None
         self.lock = threading.Lock()  # serialises all use of self.conn
@@ -119,8 +85,10 @@ class Server:
 
     # ---- database -------------------------------------------------------
     def _open_db(self) -> None:
-        if not os.path.exists(self.db_path):
-            raise FileNotFoundError(f"database not found: {self.db_path} (run `index` first)")
+        self.first_run = not os.path.exists(self.db_path)
+        if self.first_run:  # fresh box or data dir: create an empty index; the first pass fills it
+            core.connect(self.db_path).close()
+            log(f"created new database {self.db_path}; first index pass starts right away")
         # Read-only: the server never writes through this connection.
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, check_same_thread=False)
         conn.execute("PRAGMA busy_timeout=5000")
@@ -199,8 +167,9 @@ class Server:
             "last_index": meta.get("last_index"),
             "requests": self.requests,
             "reindex_interval_s": self.reindex_interval,
-            "roots_file": self.roots_file,
-            "roots": len(read_list(self.roots_file)) if self.roots_file else 0,
+            "data_dir": self.settings.data_dir,
+            "config_file": self.settings.config_file,
+            "workspace": self.settings.workspace,
             "indexer": dict(self.index_state),
         }
 
@@ -250,7 +219,7 @@ class Server:
     # ---- indexer thread -------------------------------------------------
     def indexer_loop(self) -> None:
         # First incremental pass shortly after start, then every interval.
-        delay = 5.0 if self.reindex_interval > 0 else None
+        delay = (0.5 if self.first_run else 5.0) if self.reindex_interval > 0 else None
         while not self.stop.is_set():
             if delay is None:
                 self.wake.wait()
@@ -263,13 +232,13 @@ class Server:
             delay = self.reindex_interval if self.reindex_interval > 0 else None
 
     def run_reindex(self) -> None:
-        roots = [r for r in read_list(self.roots_file)] if self.roots_file else []
-        roots = [r for r in roots if os.path.exists(r)]
+        cfg = config.Settings(self.settings.config_file)  # re-read: roots and excludes may have changed
+        roots = cfg.roots()
         if not roots:
-            self.index_state["last_error"] = f"no roots to index (roots file: {self.roots_file})"
+            self.index_state["last_error"] = "no folders to index (see `roots` and the config file)"
             log(self.index_state["last_error"])
             return
-        excludes = read_list(self.excludes_file) if self.excludes_file else []
+        excludes = cfg.excludes()
         st = self.index_state
         st["running"] = True
         st["last_started"] = _now()
@@ -278,11 +247,13 @@ class Server:
             # Own read-write connection; SQLite serialises it against readers.
             conn = core.connect(self.db_path)
             conn.execute("PRAGMA busy_timeout=30000")
-            opts = core.Options(max_bytes=self.max_bytes, extra_exclude=excludes)
-            rep = core.index_paths(conn, roots, opts, prune=True, db_path=self.db_path)
+            opts = core.Options(max_bytes=int(cfg.max_mb * 1024 * 1024), extra_exclude=excludes)
+            rep = core.index_paths(conn, roots, opts, prune=True, db_path=self.db_path,
+                                   prune_scope=cfg.prune_scope(), prune_guard=0.5)
             res = {"seconds": round(rep.seconds, 2), "roots": len(roots), "seen": rep.seen,
                    "added": rep.added, "updated": rep.updated, "unchanged": rep.unchanged,
-                   "touched": rep.touched, "removed": rep.removed, "errors": rep.errors}
+                   "touched": rep.touched, "removed": rep.removed, "errors": rep.errors,
+                   "prune_skipped": rep.prune_skipped}
             st["last_result"] = res
             st["last_error"] = None
             st["last_seconds"] = res["seconds"]
@@ -340,7 +311,7 @@ class Server:
         idx = threading.Thread(target=self.indexer_loop, name="indexer", daemon=True)
         idx.start()
         log(f"listening on {self.socket_path} (mode 600), db {self.db_path}, "
-            f"reindex every {self.reindex_interval:g}s, roots file {self.roots_file}")
+            f"reindex every {self.reindex_interval:g}s, workspace {self.settings.workspace}")
         try:
             while not self.stop.is_set():
                 try:

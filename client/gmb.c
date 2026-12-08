@@ -1,21 +1,36 @@
-/* grobie-memory-bank fast client: sends one search to the always-on server
- * over its Unix domain socket and prints the reply.
+/* grok-bot-memory-bank fast client: sends one search to the always-on server
+ * over its Unix domain socket and prints the reply. If the server is not
+ * running it starts it (service/start.sh) and retries, so just calling `gmb`
+ * keeps the service alive.
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * Usage: gmb [options] QUERY...        (same search options as the CLI)
  *        gmb ping | gmb status | gmb reindex
- * Socket: --socket PATH, else $GROBIE_MB_SOCKET, else the default below.
+ * Options: -n N  --limit N  --path GLOB  --since DATE  --until DATE
+ *          --mode auto|and|or  --raw  --chunks  --json
+ *          --socket PATH  --no-autostart
+ * Where things are (first match wins):
+ *   socket:      --socket, $MEMORY_BANK_SOCKET, <data dir>/service/mb.sock
+ *   data dir:    $MEMORY_BANK_DIR, `data_dir` in the config file, /workspace/memory-bank
+ *                (if /workspace exists) or ~/.local/share/memory-bank
+ *   config file: $MEMORY_BANK_CONFIG, $XDG_CONFIG_HOME/memory-bank/config,
+ *                ~/.config/memory-bank/config
+ *   install dir for auto-start: $MEMORY_BANK_REPO or `repo` in the config file
+ * Auto-start is off when $MEMORY_BANK_NO_AUTOSTART is set or with --no-autostart.
  * Exit codes: 0 results, 1 no results, 2 error, 3 server not reachable.
  */
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
-
-#define DEFAULT_SOCKET "/workspace/grobie/memory-bank-data/service/mb.sock"
 
 static char req[1 << 20];
 static size_t rlen = 0;
@@ -44,22 +59,137 @@ static void put_json_string(const char *s) {
     put("\"", 1);
 }
 
+/* ---- config ---------------------------------------------------------- */
+
+static char cfg_data_dir[PATH_MAX], cfg_repo[PATH_MAX], cfg_path[PATH_MAX];
+
+static void trim_copy(char *dst, size_t cap, const char *src) {
+    while (*src == ' ' || *src == '\t') src++;
+    size_t n = strlen(src);
+    while (n && (src[n - 1] == ' ' || src[n - 1] == '\t' || src[n - 1] == '\r' || src[n - 1] == '\n')) n--;
+    if (n >= 2 && (src[0] == '"' || src[0] == '\'') && src[n - 1] == src[0]) { src++; n -= 2; }
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static void expand_home(char *p, size_t cap) {
+    if (p[0] == '~' && (p[1] == '/' || p[1] == 0)) {
+        const char *h = getenv("HOME");
+        char tmp[PATH_MAX];
+        if (h) { snprintf(tmp, sizeof tmp, "%s%s", h, p + 1); snprintf(p, cap, "%s", tmp); }
+    }
+}
+
+static void load_config(void) {
+    const char *e = getenv("MEMORY_BANK_CONFIG"), *x = getenv("XDG_CONFIG_HOME"), *h = getenv("HOME");
+    if (e && *e) snprintf(cfg_path, sizeof cfg_path, "%s", e);
+    else if (x && *x) snprintf(cfg_path, sizeof cfg_path, "%s/memory-bank/config", x);
+    else if (h && *h) snprintf(cfg_path, sizeof cfg_path, "%s/.config/memory-bank/config", h);
+    else return;
+    expand_home(cfg_path, sizeof cfg_path);
+    FILE *f = fopen(cfg_path, "r");
+    if (!f) return;
+    char line[PATH_MAX + 64];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#') continue;
+        *eq = 0;
+        char key[64];
+        trim_copy(key, sizeof key, line);
+        if (!strcmp(key, "data_dir")) { trim_copy(cfg_data_dir, sizeof cfg_data_dir, eq + 1); expand_home(cfg_data_dir, sizeof cfg_data_dir); }
+        else if (!strcmp(key, "repo")) { trim_copy(cfg_repo, sizeof cfg_repo, eq + 1); expand_home(cfg_repo, sizeof cfg_repo); }
+    }
+    fclose(f);
+}
+
+static void resolve_socket(char *out, size_t cap) {
+    const char *s = getenv("MEMORY_BANK_SOCKET");
+    if (!s || !*s) s = getenv("GROBIE_MB_SOCKET");
+    if (s && *s) { snprintf(out, cap, "%s", s); return; }
+    const char *d = getenv("MEMORY_BANK_DIR");
+    char data[PATH_MAX - 32];
+    if (d && *d) snprintf(data, sizeof data, "%s", d);
+    else if (cfg_data_dir[0]) snprintf(data, sizeof data, "%s", cfg_data_dir);
+    else {
+        struct stat st;
+        const char *h = getenv("HOME");
+        if (stat("/workspace", &st) == 0 && S_ISDIR(st.st_mode)) snprintf(data, sizeof data, "/workspace/memory-bank");
+        else snprintf(data, sizeof data, "%s/.local/share/memory-bank", h ? h : ".");
+    }
+    snprintf(out, cap, "%s/service/mb.sock", data);
+}
+
+static int try_connect(const char *sock) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    if (strlen(sock) >= sizeof addr.sun_path) { errno = ENAMETOOLONG; return -1; }
+    strcpy(addr.sun_path, sock);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) { int e = errno; close(fd); errno = e; return -1; }
+    return fd;
+}
+
+/* Start the service (idempotent script) and wait for the socket to accept. */
+static int autostart_and_connect(const char *sock) {
+    const char *repo = getenv("MEMORY_BANK_REPO");
+    if (!repo || !*repo) repo = cfg_repo;
+    char script[PATH_MAX + 32];
+    if (!repo || !*repo) {
+        fputs("gmb: server is down and no install dir is known; run install.sh or set MEMORY_BANK_REPO\n", stderr);
+        errno = ENOENT;
+        return -1;
+    }
+    snprintf(script, sizeof script, "%s/service/start.sh", repo);
+    if (access(script, R_OK) != 0) {
+        fprintf(stderr, "gmb: cannot auto-start: %s not found\n", script);
+        errno = ENOENT;
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); }
+        if (cfg_path[0]) setenv("MEMORY_BANK_CONFIG", cfg_path, 0);
+        execlp("bash", "bash", script, "--no-wait", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    int status;
+    waitpid(pid, &status, 0);
+    for (int i = 0; i < 400; i++) {  /* up to ~20 s */
+        int fd = try_connect(sock);
+        if (fd >= 0) return fd;
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    return -1;
+}
+
 static void usage(void) {
     fputs("usage: gmb [options] QUERY...\n"
           "       gmb ping | gmb status | gmb reindex\n"
           "options: -n N  --limit N  --path GLOB  --since DATE  --until DATE\n"
-          "         --mode auto|and|or  --raw  --chunks  --json  --socket PATH\n", stderr);
+          "         --mode auto|and|or  --raw  --chunks  --json  --socket PATH  --no-autostart\n", stderr);
 }
 
 int main(int argc, char **argv) {
-    const char *sock = getenv("GROBIE_MB_SOCKET");
-    if (!sock || !*sock) sock = DEFAULT_SOCKET;
+    char sockbuf[PATH_MAX];
+    const char *sock;
+    int autostart = !(getenv("MEMORY_BANK_NO_AUTOSTART") && *getenv("MEMORY_BANK_NO_AUTOSTART"));
     const char *op = "search";
     const char *limit = NULL, *path = NULL, *since = NULL, *until = NULL, *mode = NULL;
     int raw = 0, chunks = 0, json = 0, i = 1, saw_search_opt = 0;
     char query[65536];
     size_t qlen = 0;
     int no_more_opts = 0;
+
+    load_config();
+    resolve_socket(sockbuf, sizeof sockbuf);
+    sock = sockbuf;
 
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -80,6 +210,7 @@ int main(int argc, char **argv) {
             else if (!strcmp(a, "--until")) { NEEDVAL(); until = val; saw_search_opt = 1; }
             else if (!strcmp(a, "--mode")) { NEEDVAL(); mode = val; saw_search_opt = 1; }
             else if (!strcmp(a, "--socket")) { NEEDVAL(); sock = val; }
+            else if (!strcmp(a, "--no-autostart")) autostart = 0;
             else if (!strcmp(a, "--raw")) { raw = 1; saw_search_opt = 1; }
             else if (!strcmp(a, "--chunks")) { chunks = 1; saw_search_opt = 1; }
             else if (!strcmp(a, "--json")) json = 1;  /* applies to search and status */
@@ -113,13 +244,10 @@ int main(int argc, char **argv) {
     }
     puts_("}\n");
 
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof addr);
-    addr.sun_family = AF_UNIX;
-    if (strlen(sock) >= sizeof addr.sun_path) { fputs("gmb: socket path too long\n", stderr); return 2; }
-    strcpy(addr.sun_path, sock);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+    int fd = try_connect(sock);
+    if (fd < 0 && autostart && (errno == ENOENT || errno == ECONNREFUSED))
+        fd = autostart_and_connect(sock);
+    if (fd < 0) {
         fprintf(stderr, "gmb: cannot reach memory-bank server at %s (%s)\n", sock, strerror(errno));
         return 3;
     }

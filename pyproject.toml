@@ -3,9 +3,9 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "grobie-memory-bank"
-version = "0.1.0"
-description = "Searchable long-term memory bank for the Grobie crew (SQLite FTS5 benchmark build)."
+name = "grok-bot-memory-bank"
+version = "0.2.0"
+description = "Searchable long-term memory bank for Grok Bots: always-on local search service over your workspace (community project, not an official xAI product)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "GPL-3.0-or-later" }
@@ -15,6 +15,7 @@ classifiers = [
 ]
 
 [project.scripts]
+grok-bot-memory-bank = "grobie_memory_bank.cli:main"
 grobie-memory-bank = "grobie_memory_bank.cli:main"
 
 [tool.setuptools]
