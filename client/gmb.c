@@ -19,6 +19,8 @@
  * Auto-start is off when $MEMORY_BANK_NO_AUTOSTART is set or with --no-autostart.
  * Exit codes: 0 results, 1 no results, 2 error, 3 server not reachable.
  */
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -169,9 +171,79 @@ static int autostart_and_connect(const char *sock) {
     return -1;
 }
 
+
+/* ---- gmb looks: locked crew looks registry (handled locally, no server) ---- */
+#define LOOKS_DIR "/workspace/grobie/crew-looks-master"
+static const char *looks_dirs[] = {"grobie","the-boss","the-bard","the-purser","audi","visionary","the-proprietor"};
+static const char *looks_names[] = {"Admiral Sir Grobie","The Boss","The Bard","The Purser","Audi","Visionary","The Proprietor"};
+#define NLOOKS 7
+
+static void norm(char *dst, size_t cap, const char *src) {
+    size_t n = 0;
+    for (; *src && n + 1 < cap; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c == ' ' || c == '_' || c == '-') continue;
+        dst[n++] = (char)tolower(c);
+    }
+    dst[n] = 0;
+}
+
+static int looks_cmd(int argc, char **argv) {
+    char want[128] = "";
+    for (int i = 0; i < argc; i++) {
+        if (argv[i][0] == '-' ) continue;
+        strncat(want, argv[i], sizeof want - strlen(want) - 1);
+    }
+    char w[128]; norm(w, sizeof w, want);
+    if (!w[0] || !strcmp(w, "all") || !strcmp(w, "list")) {
+        printf("CREW LOOKS MASTER: %s/CREW-LOOKS-MASTER.md\n", LOOKS_DIR);
+        for (int k = 0; k < NLOOKS; k++)
+            printf("  %-18s gmb looks %s\n", looks_names[k], looks_dirs[k]);
+        return 0;
+    }
+    int hit = -1;
+    for (int k = 0; k < NLOOKS && hit < 0; k++) {
+        char a[64], b[64];
+        norm(a, sizeof a, looks_dirs[k]); norm(b, sizeof b, looks_names[k]);
+        if (!strcmp(w, a) || !strcmp(w, b)) hit = k;
+    }
+    if (hit < 0 && (!strcmp(w, "captain") || !strcmp(w, "capn") || !strcmp(w, "cap'n") || !strcmp(w, "proprietor"))) hit = 6;
+    if (hit < 0 && (!strcmp(w, "boss"))) hit = 1;
+    if (hit < 0 && (!strcmp(w, "bard"))) hit = 2;
+    if (hit < 0 && (!strcmp(w, "purser"))) hit = 3;
+    if (hit < 0 && (!strcmp(w, "auditor"))) hit = 4;
+    if (hit < 0) { fprintf(stderr, "gmb looks: unknown character '%s'. Try: gmb looks\n", want); return 2; }
+    char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s/%s", LOOKS_DIR, looks_dirs[hit]);
+    char look[PATH_MAX]; snprintf(look, sizeof look, "%s/LOOK.md", dir);
+    FILE *f = fopen(look, "r");
+    if (!f) { fprintf(stderr, "gmb looks: cannot read %s\n", look); return 2; }
+    char buf[65536]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) fwrite(buf, 1, n, stdout);
+    fclose(f);
+    printf("\n## Files (absolute paths)\n- %s\n", look);
+    DIR *dp = opendir(dir);
+    if (dp) {
+        struct dirent *e;
+        char names[64][256]; int cnt = 0;
+        while ((e = readdir(dp)) && cnt < 64) {
+            const char *nm = e->d_name; size_t l = strlen(nm);
+            if (nm[0] == '.' || !strcmp(nm, "LOOK.md")) continue;
+            if ((l > 4 && (!strcasecmp(nm + l - 4, ".png") || !strcasecmp(nm + l - 4, ".jpg"))) ||
+                (l > 5 && !strcasecmp(nm + l - 5, ".jpeg")))
+                snprintf(names[cnt++], 256, "%s", nm);
+        }
+        closedir(dp);
+        for (int a = 0; a < cnt; a++) for (int b = a + 1; b < cnt; b++)
+            if (strcmp(names[a], names[b]) > 0) { char t[256]; strcpy(t, names[a]); strcpy(names[a], names[b]); strcpy(names[b], t); }
+        for (int a = 0; a < cnt; a++) printf("- %s/%s\n", dir, names[a]);
+    }
+    return 0;
+}
+
 static void usage(void) {
     fputs("usage: gmb [options] QUERY...\n"
           "       gmb ping | gmb status | gmb reindex\n"
+          "       gmb looks [NAME]   (locked crew looks: LOOK.md + reference stills)\n"
           "options: -n N  --limit N  --path GLOB  --since DATE  --until DATE\n"
           "         --mode auto|and|or  --raw  --chunks  --json  --socket PATH  --no-autostart\n", stderr);
 }
@@ -186,6 +258,10 @@ int main(int argc, char **argv) {
     char query[65536];
     size_t qlen = 0;
     int no_more_opts = 0;
+
+    for (int k = 1; k < argc; k++) {
+        if (!strcmp(argv[k], "looks") && (k == 1)) return looks_cmd(argc - 2, argv + 2);
+    }
 
     load_config();
     resolve_socket(sockbuf, sizeof sockbuf);

@@ -43,6 +43,7 @@ gmb -n 5 "gearbox torque" --path '*/research/*' --since 2026-11-01
 gmb --json "dmarc policy"
 gmb status                               # uptime, last index pass, file count
 gmb reindex                              # index pass now
+gmb looks [NAME]                         # locked crew looks: LOOK.md + reference stills
 ```
 
 It takes the same search options as the CLI (`-n/--limit`, `--path`, `--since`, `--until`, `--mode auto|and|or`, `--raw`, `--chunks`, `--json`) and returns the same output and exit codes (0 results, 1 none, 2 error, 3 server unreachable). **If the service is down, `gmb` starts it and retries**, so any bot that just calls `gmb` keeps it alive.
