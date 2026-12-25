@@ -174,9 +174,9 @@ static int autostart_and_connect(const char *sock) {
 
 /* ---- gmb looks: locked crew looks registry (handled locally, no server) ---- */
 #define LOOKS_DIR "/workspace/grobie/crew-looks-master"
-static const char *looks_dirs[] = {"grobie","the-boss","the-bard","the-purser","audi","visionary","the-proprietor"};
-static const char *looks_names[] = {"Admiral Sir Grobie","The Boss","The Bard","The Purser","Audi","Visionary","The Proprietor"};
-#define NLOOKS 7
+static const char *looks_dirs[] = {"grobie","the-bard","the-purser","audi","the-proprietor"};
+static const char *looks_names[] = {"Admiral Sir Grobie","The Bard","The Purser","Audi","The Proprietor"};
+#define NLOOKS 5
 
 static void norm(char *dst, size_t cap, const char *src) {
     size_t n = 0;
@@ -207,11 +207,10 @@ static int looks_cmd(int argc, char **argv) {
         norm(a, sizeof a, looks_dirs[k]); norm(b, sizeof b, looks_names[k]);
         if (!strcmp(w, a) || !strcmp(w, b)) hit = k;
     }
-    if (hit < 0 && (!strcmp(w, "captain") || !strcmp(w, "capn") || !strcmp(w, "cap'n") || !strcmp(w, "proprietor"))) hit = 6;
-    if (hit < 0 && (!strcmp(w, "boss"))) hit = 1;
-    if (hit < 0 && (!strcmp(w, "bard"))) hit = 2;
-    if (hit < 0 && (!strcmp(w, "purser"))) hit = 3;
-    if (hit < 0 && (!strcmp(w, "auditor"))) hit = 4;
+    if (hit < 0 && (!strcmp(w, "captain") || !strcmp(w, "capn") || !strcmp(w, "cap'n") || !strcmp(w, "proprietor"))) hit = 4;
+    if (hit < 0 && (!strcmp(w, "bard"))) hit = 1;
+    if (hit < 0 && (!strcmp(w, "purser"))) hit = 2;
+    if (hit < 0 && (!strcmp(w, "auditor"))) hit = 3;
     if (hit < 0) { fprintf(stderr, "gmb looks: unknown character '%s'. Try: gmb looks\n", want); return 2; }
     char dir[PATH_MAX]; snprintf(dir, sizeof dir, "%s/%s", LOOKS_DIR, looks_dirs[hit]);
     char look[PATH_MAX]; snprintf(look, sizeof look, "%s/LOOK.md", dir);
